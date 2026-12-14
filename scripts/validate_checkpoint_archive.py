@@ -140,6 +140,16 @@ def validate_checkpoint(path: Path, *, root: str = ROOT) -> dict[str, int]:
                     raise ValueError(
                         f"Unsupported special checkpoint member {name!r} (type {member.type!r})"
                     )
+            # tarfile stops at the first zero header, before all record
+            # padding has traversed zstd's pipe. Closing it early can make a
+            # valid Windows checkpoint report "/*stdout*: Invalid argument".
+            # Drain the buffered tar reader, not just the underlying pipe.
+            # Permit bounded zero padding only, never a second archive.
+            remaining_padding = 1024 * 1024
+            while chunk := archive.fileobj.read(64 * 1024):
+                remaining_padding -= len(chunk)
+                if remaining_padding < 0 or chunk.strip(b"\x00"):
+                    raise ValueError("Invalid or excessive checkpoint tar padding")
     except Exception:
         proc.kill()
         proc.wait(timeout=10)

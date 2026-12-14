@@ -15,6 +15,31 @@ SPEC.loader.exec_module(dispatch)
 
 
 class WorkflowDispatchTests(unittest.TestCase):
+    def test_transient_metadata_errors_retry_get_only(self):
+        replies = [
+            dispatch.DispatchError("invalid character 'o' in literal null (expecting 'u')"),
+            dispatch.DispatchError("gh: HTTP 503"),
+            subprocess.CompletedProcess([], 0, "2026-12-10T15:12:35Z", ""),
+        ]
+        with mock.patch.object(dispatch, "run_gh", side_effect=replies) as run, \
+             mock.patch.object(dispatch.time, "sleep") as sleep:
+            self.assertEqual(dispatch.workflow_run_created_at("owner/project", "48577363495"),
+                             datetime(2026, 12, 10, 15, 12, 35, tzinfo=timezone.utc))
+            self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(3)])
+            self.assertEqual(run.call_args_list, [mock.call([
+                "api", "repos/owner/project/actions/runs/48577363495", "--jq", ".created_at",
+            ])] * 3)
+
+    def test_metadata_auth_failure_or_invalid_identity_never_retried(self):
+        for case in (dispatch.DispatchError("gh: HTTP 403"),
+                     subprocess.CompletedProcess([], 0, "not a sha", "")):
+            with mock.patch.object(dispatch, "run_gh", side_effect=[case]) as run, \
+                 mock.patch.object(dispatch.time, "sleep") as sleep:
+                with self.assertRaises(dispatch.DispatchError):
+                    dispatch.resolve_ref_sha("owner/project", "main")
+                self.assertEqual(run.call_count, 1)
+                sleep.assert_not_called()
+
     def test_dispatch_lookup_env_is_validated_and_clamped(self):
         with mock.patch.dict(dispatch.os.environ, {"X": "garbage"}, clear=False):
             self.assertEqual(dispatch._bounded_int_env("X", 1000, 100, 5000), 1000)

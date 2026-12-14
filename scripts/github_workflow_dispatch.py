@@ -113,17 +113,34 @@ def list_recent_runs(
     raise last
 
 
+def _read_scalar(endpoint: str, field: str) -> subprocess.CompletedProcess[str]:
+    """Retry transient failures of a GET only. Dispatch is still sent once."""
+    for delay in (1, 3, 0):
+        try:
+            return run_gh(["api", endpoint, "--jq", field])
+        except DispatchError as exc:
+            # gh --jq reports an invalid JSON token instead of an HTTP status
+            # for some gateway error pages. Never retry permission errors.
+            if (
+                not delay
+                or re.search(r"HTTP 4[0-9]{2}", str(exc), re.IGNORECASE)
+                or not re.search(
+                    r"HTTP 5[0-9]{2}|timed? out|connection reset|TLS handshake|"
+                    r"invalid character .+ (?:in literal|looking for beginning)|"
+                    r"unexpected end of JSON input|unexpected EOF",
+                    str(exc), re.IGNORECASE,
+                )
+            ):
+                raise
+            print(f"::warning::Retrying GitHub dispatch metadata GET in {delay}s")
+            time.sleep(delay)
+    raise AssertionError("dispatch metadata retry budget exhausted")
+
+
 def workflow_run_created_at(repository: str, run_id: str) -> datetime:
     if not run_id.isdigit():
         raise ValueError(f"Run ID must be numeric: {run_id!r}")
-    result = run_gh(
-        [
-            "api",
-            f"repos/{repository}/actions/runs/{run_id}",
-            "--jq",
-            ".created_at",
-        ]
-    )
+    result = _read_scalar(f"repos/{repository}/actions/runs/{run_id}", ".created_at")
     raw = (result.stdout or "").strip()
     try:
         created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -142,9 +159,7 @@ def normalize_expected_sha(value: str) -> str:
 
 def resolve_ref_sha(repository: str, ref: str) -> str:
     encoded_ref = urllib.parse.quote(ref, safe="")
-    result = run_gh(
-        ["api", f"repos/{repository}/commits/{encoded_ref}", "--jq", ".sha"]
-    )
+    result = _read_scalar(f"repos/{repository}/commits/{encoded_ref}", ".sha")
     sha = (result.stdout or "").strip()
     if not SHA_RE.fullmatch(sha):
         raise DispatchError(f"GitHub returned an invalid commit SHA for ref {ref!r}: {sha!r}")
