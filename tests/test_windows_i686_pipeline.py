@@ -31,6 +31,39 @@ CHECKPOINT_FIXTURE_RUNNER_ENV = {
 
 
 class WindowsI686PipelineTests(unittest.TestCase):
+    def test_stable_subbranch_gitiles_positions_are_exact(self):
+        for position in ("refs/branch-heads/8127_36@{#32}",
+                         "refs/branch-heads/8127_36@{#35}",
+                         "refs/branch-heads/8154_18@{#5}"):
+            with self.subTest(position=position):
+                self.assertEqual(pipeline.validate_chromium_commit_position(position, "tag"), position)
+        for branch in ("8127_", "_36", "8127_00", "8127_036", "8127_a", "8127_36_1",
+                       "8127/36", "8127-36", "8127 36"):
+            with self.subTest(branch=branch), self.assertRaises(pipeline.WindowsPipelineError):
+                pipeline.validate_chromium_commit_position("refs/branch-heads/" + branch + "@{#35}", "tag")
+
+    def test_checkpoint_read_recovers_503_and_non_json_but_is_bounded(self):
+        args = ["api", "repos/owner/project/actions/runs/48518624097"]
+        response = subprocess.CompletedProcess([], 0, '{"head_sha":"unexpected"}', "")
+        invalid = subprocess.CompletedProcess([], 0, "not available", "")
+        with mock.patch.dict(pipeline.os.environ, {"GH_TOKEN": "test"}), \
+             mock.patch.object(pipeline.time, "sleep") as sleep, \
+             mock.patch.object(pipeline, "_run", side_effect=[
+                 pipeline.InfrastructureError("gh: HTTP 503"), invalid, response,
+             ]) as run:
+            self.assertEqual(pipeline._gh_json(args), {"head_sha": "unexpected"})
+            self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(3)])
+            self.assertTrue(all(call.args[0] == ["gh", *args] for call in run.call_args_list))
+        with mock.patch.dict(pipeline.os.environ, {"GH_TOKEN": "test"}), \
+             mock.patch.object(pipeline.time, "sleep"), \
+             mock.patch.object(pipeline, "_run", return_value=invalid) as run:
+            with self.assertRaisesRegex(pipeline.InfrastructureError, "malformed"):
+                pipeline._gh_json(args)
+            self.assertEqual(run.call_count, 3)
+            with self.assertRaisesRegex(pipeline.WindowsPipelineError, "Unexpected checkpoint"):
+                pipeline._gh_json([*args, "-X", "POST"])
+            self.assertEqual(run.call_count, 3)
+
     @staticmethod
     def _write_xz_tar(path: pathlib.Path, members: list[tuple[str, bytes]]) -> None:
         with tarfile.open(path, "w:xz") as archive:

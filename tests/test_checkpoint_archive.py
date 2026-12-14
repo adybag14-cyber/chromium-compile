@@ -58,6 +58,29 @@ class FakeProcess:
 
 
 class CheckpointArchiveTests(unittest.TestCase):
+    def test_drains_valid_tar_padding_before_closing_the_pipe(self):
+        class StrictPipe(io.BytesIO):
+            def close(self):
+                self.remaining = len(self.getvalue()) - self.tell()
+                super().close()
+        data = tar_bytes([regular("Release_x86/build.ninja"), regular("Release_x86/args.gn")])
+        fake = FakeProcess(b"")
+        fake.stdout = StrictPipe(data + bytes(128 * 1024))
+        with mock.patch.object(validator.subprocess, "Popen", return_value=fake):
+            stats = validator.validate_checkpoint(pathlib.Path("checkpoint.tar.zst"))
+        self.assertEqual(stats["member_count"], 2)
+        self.assertEqual(fake.stdout.remaining, 0)
+        self.assertFalse(fake.killed)
+
+    def test_rejects_overlong_or_nonzero_tar_padding(self):
+        data = tar_bytes([regular("Release_x86/build.ninja"), regular("Release_x86/args.gn")])
+        for extra in (bytes(1024 * 1024 + 1), data, b"unexpected"):
+            fake = FakeProcess(data + extra)
+            with mock.patch.object(validator.subprocess, "Popen", return_value=fake):
+                with self.assertRaisesRegex(ValueError, "tar padding"):
+                    validator.validate_checkpoint(pathlib.Path("checkpoint.tar.zst"))
+            self.assertTrue(fake.killed)
+
     def test_accepts_explicit_windows_output_root_without_weakening_default(self):
         def members():
             return [

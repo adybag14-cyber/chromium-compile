@@ -81,8 +81,11 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+# Gitiles also emits stable sub-branches, e.g. 158.0.8127.91 has
+# Cr-Commit-Position: refs/branch-heads/8127_36@{#35}. Only one numeric
+# suffix is allowed; the exact tag commit, timestamp and source checks remain.
 CHROMIUM_COMMIT_POSITION_RE = re.compile(
-    r"^refs/(?:heads/main|branch-heads/[1-9][0-9]*)@\{#[1-9][0-9]*\}$"
+    r"^refs/(?:heads/main|branch-heads/[1-9][0-9]*(?:_[1-9][0-9]*)?)@\{#[1-9][0-9]*\}$"
 )
 GN_TARGET_LABEL_RE = re.compile(
     r"^//[A-Za-z0-9_./+-]+:[A-Za-z0-9_.+-]+$"
@@ -3327,11 +3330,29 @@ def read_prepared_state(work_root: Path) -> PreparedState:
 def _gh_json(args: Sequence[str], *, timeout: int = 120) -> object:
     if not os.environ.get("GH_TOKEN"):
         raise InfrastructureError("GH_TOKEN is required for checkpoint provenance validation")
-    result = _run(["gh", *args], timeout=timeout, capture=True)
-    try:
-        return json.loads(result.stdout or "null")
-    except json.JSONDecodeError as exc:
-        raise InfrastructureError("GitHub CLI returned malformed JSON") from exc
+    # Retry only the two read-only checkpoint APIs, not a dispatch or
+    # any write. A recovered response still goes through all provenance checks.
+    if len(args) != 2 or args[0] != "api" or not re.fullmatch(
+        r"repos/[^/]+/[^/]+/actions/runs/[0-9]+(?:/artifacts\?[^\s]+)?", args[1]
+    ):
+        raise WindowsPipelineError("Unexpected checkpoint API read")
+    for delay in (1, 3, 0):
+        try:
+            result = _run(["gh", *args], timeout=timeout, capture=True)
+            return json.loads(result.stdout or "")
+        except InfrastructureError as exc:
+            if not delay or not re.search(
+                r"HTTP 5[0-9]{2}|timed? out|connection reset|TLS handshake|"
+                r"temporary failure in name resolution|could not resolve host",
+                str(exc), re.IGNORECASE,
+            ):
+                raise
+        except json.JSONDecodeError as exc:
+            if not delay:
+                raise InfrastructureError("GitHub CLI returned malformed JSON") from exc
+        print(f"::warning::Retrying GitHub checkpoint metadata GET in {delay}s")
+        time.sleep(delay)
+    raise AssertionError("checkpoint metadata retry budget exhausted")
 
 
 def verify_checkpoint_run(
